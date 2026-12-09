@@ -17,6 +17,26 @@ bool WriteRead(HidDev& d, std::vector<BYTE> req, std::vector<BYTE>& resp, int ti
     return d.Write(req) && d.Read(resp, timeoutMs) > 0;
 }
 
+// Sends a 2-byte command and waits for an input report echoing both bytes, skipping unsolicited
+// reports (e.g. ChatMix/volume/mute events on the Arctis 7 FF43 collection) and resending once if
+// a reply is lost.
+bool WriteReadEcho(HidDev& d, BYTE b0, BYTE b1, std::vector<BYTE>& resp, size_t minLen, int timeoutMs = 1000) {
+    d.Flush();
+    const ULONGLONG start = GetTickCount64(), end = start + (ULONGLONG)timeoutMs;
+    ULONGLONG resend = start;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end) return false;
+        if (now >= resend) {
+            if (!d.Write({ b0, b1 })) return false;
+            resend = now + 250;
+        }
+        int wait = (int)((std::min)(resend, end) - now);
+        if (wait <= 0 || d.Read(resp, wait) < 0) continue;
+        if (resp.size() >= minLen && resp[0] == b0 && resp[1] == b1) return true;
+    }
+}
+
 DeviceStatus Headset(USHORT pid, const wchar_t* name) {
     DeviceStatus s;
     s.key = L"steelseries:" + Hex4(pid);
@@ -38,13 +58,24 @@ bool Arctis1(HidDev& d, USHORT pid, DeviceStatus& s) {
     return true;
 }
 
-// Arctis 7 / 7 2019 / Pro 2019: 06 18 -> [2] %.
+// Arctis 7 / 7 2019 / Pro 2019:
+//   06 14 -> [2]==03 connected (01/00 offline);
+//   06 18 -> [2] % (0xFF = unmeasured).
+// Checking 06 14 first avoids showing a stale cached percentage from the transmitter while the
+// headset is powered off, and matching the 2-byte echo ignores unsolicited dial/button reports.
 bool Arctis7(HidDev& d, USHORT pid, DeviceStatus& s) {
-    std::vector<BYTE> r;
-    if (!WriteRead(d, { 0x06, 0x18 }, r) || r.size() < 3) return false;
+    std::vector<BYTE> st;
+    bool hasStatus = WriteReadEcho(d, 0x06, 0x14, st, 3, 500);
     s = Headset(pid, pid == 0x1252 ? L"SteelSeries Arctis Pro" : L"SteelSeries Arctis 7");
-    s.percent = Clamp100(r[2]);
-    s.connected = r[2] != 0;
+    s.graceSec = 180;
+    if (hasStatus && st[2] != 0x03) {
+        s.connected = false;
+        return true;
+    }
+    std::vector<BYTE> r;
+    if (!WriteReadEcho(d, 0x06, 0x18, r, 3, 1000)) return false;
+    s.connected = hasStatus ? true : (r[2] != 0);
+    if (s.connected && r[2] != 0xFF) s.percent = Clamp100(r[2]);
     return true;
 }
 

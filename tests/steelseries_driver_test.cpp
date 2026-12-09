@@ -3,15 +3,20 @@
 
 #include <cassert>
 #include <cstdio>
+#include <deque>
 
 namespace {
 std::vector<BYTE> reply;
+std::deque<std::vector<BYTE>> replyQueue;
+std::vector<std::vector<BYTE>> written;
 int opens = 0, writes = 0, reads = 0;
 bool openOk = true, writeOk = true;
 
 PollContext Context(USHORT pid = 0x225D) {
     opens = writes = reads = 0;
     openOk = writeOk = true;
+    replyQueue.clear();
+    written.clear();
     reply.assign(64, 0);
     reply[0] = 0x06;
     reply[1] = 0xB0;
@@ -40,15 +45,21 @@ bool HidDev::Open(const HidColl& c) {
 void HidDev::Close() {}
 void HidDev::Flush() {}
 bool HidDev::Write(const std::vector<BYTE>& request, int timeoutMs) {
-    assert((request == std::vector<BYTE>{ 0x06, 0xB0 }));
+    if (c_.pid == 0x225D || c_.pid == 0x12E0) assert((request == std::vector<BYTE>{ 0x06, 0xB0 }));
     assert(timeoutMs > 0 && timeoutMs <= 500);
+    written.push_back(request);
     ++writes;
     // The 225D base station rejects this report ID on its FF00 collection.
-    return writeOk && c_.page() == 0xFFC0;
+    return writeOk && (c_.page() == 0xFFC0 || c_.page() == 0xFF43);
 }
 int HidDev::Read(std::vector<BYTE>& out, int timeoutMs) {
     assert(timeoutMs > 0 && timeoutMs <= 1000);
     ++reads;
+    if (!replyQueue.empty()) {
+        out = replyQueue.front();
+        replyQueue.pop_front();
+        return out.empty() ? -1 : (int)out.size();
+    }
     out = reply;
     return out.empty() ? -1 : (int)out.size();
 }
@@ -130,5 +141,47 @@ int main() {
         PollSteelSeries(ctx);
         assert(ctx.out.empty() && ctx.claimed.empty() && opens == 0 && writes == 0);
     }
-    puts("SteelSeries driver tests passed (Nova Pro PIDs, collections, battery, charging, offline, failures, filtering)");
+
+    // Arctis 7 (0x12AD): skips unsolicited packets before 06 14 / 06 18 echoes.
+    auto arctis7Ctx = [](USHORT pid = 0x12AD) {
+        auto c = Context(pid);
+        c.colls[0].iface = 5;
+        c.colls[0].caps.UsagePage = 0xFF43;
+        c.colls[0].caps.Usage = 0x0202;
+        c.colls[0].caps.InputReportByteLength = 31;
+        c.colls[0].caps.OutputReportByteLength = 31;
+        return c;
+    };
+    {
+        ctx = arctis7Ctx();
+        replyQueue = {
+            { 0x06, 0x24, 0x00, 0xFF },  // unsolicited ChatMix packet
+            { 0x06, 0x14, 0x03, 0x00 },  // connected
+            { 0x06, 0x24, 0x40, 0x00 },  // another unsolicited packet before battery reply
+            { 0x06, 0x18, 0x4B, 0x00 },  // 75%
+        };
+        PollSteelSeries(ctx);
+        assert(ctx.out.size() == 1 && ctx.IsClaimed(0x1038, 0x12AD));
+        assert(ctx.out[0].name == L"SteelSeries Arctis 7" && ctx.out[0].key == L"steelseries:12AD");
+        assert(ctx.out[0].connected && ctx.out[0].percent == 75 && ctx.out[0].graceSec == 180);
+    }
+    {
+        // Offline via 06 14 -> 0x01: must not return stale cached battery %.
+        ctx = arctis7Ctx();
+        replyQueue = { { 0x06, 0x14, 0x01, 0x00 } };
+        PollSteelSeries(ctx);
+        assert(ctx.out.size() == 1 && !ctx.out[0].connected && ctx.out[0].percent == -1);
+        assert(writes == 1);  // did not even need 06 18
+    }
+    {
+        // Unmeasured sentinel 0xFF must stay unknown (-1), not clamp to 100%.
+        ctx = arctis7Ctx();
+        replyQueue = {
+            { 0x06, 0x14, 0x03, 0x00 },
+            { 0x06, 0x18, 0xFF, 0x00 },
+        };
+        PollSteelSeries(ctx);
+        assert(ctx.out.size() == 1 && ctx.out[0].connected && ctx.out[0].percent == -1);
+    }
+    puts("SteelSeries driver tests passed (Nova Pro + Arctis 7 echo filtering, status, offline, unmeasured)");
 }
